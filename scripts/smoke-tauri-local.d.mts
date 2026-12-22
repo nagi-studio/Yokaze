@@ -10,3 +10,5 @@ export function resolveTauriSmokeExecutable(
 ): string;
 
 export function tauriSmokeExitTimeoutMs(includeWebview: boolean): number;
+
+export function assertPortStopped(port: number): Promise<void>;

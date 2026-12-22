@@ -77,3 +77,53 @@ test('正常响应原样透传，包括非 401 的失败状态', async () => {
   expect(failure.status).toBe(502);
   expect(onUnauthorized).toHaveBeenCalledTimes(0);
 });
+
+const stalledBody =
+  (status: number) => async (_input: RequestInfo | URL, init?: RequestInit) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          init?.signal?.addEventListener(
+            'abort',
+            () => controller.error(init.signal?.reason),
+            { once: true }
+          );
+        },
+      }),
+      { status }
+    );
+
+test('响应头返回后读取正文仍有超时，401 正文超时不触发登出', async () => {
+  const onUnauthorized = mock(() => {});
+  const wrapped = createNativeFetch({
+    timeoutMs: 30,
+    fetcher: stalledBody(200),
+  });
+  const response = await wrapped('/api/native/detail');
+  await expect(response.json()).rejects.toThrow();
+  const auth = createNativeFetch({
+    timeoutMs: 30,
+    fetcher: stalledBody(401),
+    onUnauthorized,
+  });
+  await expect(auth('/api/native/library')).rejects.toThrow('请求超时');
+  expect(onUnauthorized).not.toHaveBeenCalled();
+});
+
+test('调用方可以在请求前和正文读取期间取消，包括 Request 自带的 signal', async () => {
+  const caller = new AbortController();
+  const wrapped = createNativeFetch({ fetcher: stalledBody(200) });
+  const request = new Request('http://localhost/test', {
+    signal: caller.signal,
+  });
+  const response = await wrapped(request);
+  const body = response.text();
+  caller.abort(new Error('cancelled'));
+  await expect(body).rejects.toThrow('cancelled');
+  const fetcher = mock(async () => new Response('unused'));
+  const cancelled = createNativeFetch({ fetcher });
+  await expect(cancelled('/test', { signal: caller.signal })).rejects.toThrow(
+    'cancelled'
+  );
+  expect(fetcher).not.toHaveBeenCalled();
+});

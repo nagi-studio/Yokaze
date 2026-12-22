@@ -230,6 +230,27 @@ bun run package:tauri:dmg  # 生成 DMG、完整 Sidecar 源码包、下载指�
 不复制 `.env` 也能正常加载主界面和网易云 API。`.env.example` 里已经有可用配置，不需要另行申请密钥；
 `.env` 不进版本库。运行仓库里的 `npx` 辅助命令时另需 Node 20 以上。
 
+Windows x64 可以直接在 PowerShell 开发。安装 Visual Studio 2022 Build Tools 的「使用 C++ 的桌面开发」
+工作负载、Windows SDK、WebView2 和 Rust MSVC 工具链。在仓库根目录执行下列命令，
+工具链选择仅对这个目录生效。Rust 1.91.0 同时满足桌面和 TUI 的要求。
+当前锁定的 tauri-build 2.6.3 在 Cargo 1.100 的新目录结构下可能把 Sidecar 放到
+`target/debug/build/`，导致主程序启动时报找不到文件。
+
+```powershell
+rustup toolchain install 1.91.0
+rustup override set 1.91.0
+bun install --frozen-lockfile
+bun run build:tauri:renderer
+bun run smoke:tauri:dev:windows
+bun run dev:tauri
+```
+
+运行检查前请先退出正在运行的 Yokaze。检查会启动开发版，验证 WebView2、同源代理、
+播放器接口和进程树采样，随后自动退出。日常只需运行 `bun run dev:tauri`。
+修改 Sidecar 或 core 后重新启动开发命令以刷新 Sidecar。若要单独采样已运行的播放器，
+可执行 `bun scripts/measure-process-tree.mjs --pid <主进程 PID> --duration 30`。
+Windows 发布版可用 `bun run smoke:tauri:core --metrics` 在现有检查中开启采样。
+
 Tauri 产物在 `src-tauri/target/<target-triple>/release/bundle/`，macOS 的 DMG 和源码包在
 `dist_tauri/`。TUI 单独构建：
 

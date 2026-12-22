@@ -62,6 +62,19 @@ export function parseMetricsArgs(
 
 export function parseProcessTable(text: string): ProcessTableEntry[];
 
+interface WindowsSnapshot {
+  at: number;
+  rows: (Omit<ProcessTableEntry, 'startedAt' | 'cpuPercent'> & {
+    birth: number;
+    cpuTicks: number;
+  })[];
+}
+
+export function windowsProcessTable(
+  previous: WindowsSnapshot,
+  current: WindowsSnapshot
+): ProcessTableEntry[];
+
 export function collectProcessTree(
   processes: readonly ProcessTableEntry[],
   rootPid: number,

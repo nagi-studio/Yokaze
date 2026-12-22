@@ -8,6 +8,10 @@ const processRoles = new Set([
   'webkit-content',
   'webkit-network',
   'webkit-gpu',
+  'webview2-browser',
+  'webview2-renderer',
+  'webview2-gpu',
+  'webview2-utility',
   'other',
 ]);
 
@@ -121,6 +125,30 @@ export function parseProcessTable(text) {
       };
     })
     .filter(Boolean);
+}
+
+export function windowsProcessTable(previous, current) {
+  const elapsed = current.at - previous.at;
+  if (elapsed <= 0) throw new Error('Windows 采样间隔无效');
+  const baseline = new Map(previous.rows.map(row => [row.pid, row]));
+  return current.rows.map(({ pid, ppid, birth, cpuTicks, rssKiB, command }) => {
+    const before = baseline.get(pid);
+    // KernelModeTime + UserModeTime are 100 ns ticks. One core = 100%.
+    const delta =
+      before?.birth === birth
+        ? cpuTicks - before.cpuTicks
+        : birth >= previous.at
+        ? cpuTicks
+        : 0;
+    return {
+      pid,
+      ppid,
+      startedAt: new Date(birth).toISOString(),
+      rssKiB,
+      command,
+      cpuPercent: round(Math.max(0, delta) / (elapsed * 100)),
+    };
+  });
 }
 
 export function collectProcessTree(processes, rootPid, includePids = []) {
@@ -276,6 +304,12 @@ export function summarizeSanitizedProcesses(samples) {
 }
 
 export function processRole(command) {
+  if (/^msedgewebview2\.exe(?: |$)/i.test(command)) {
+    if (command.includes('--type=renderer')) return 'webview2-renderer';
+    if (command.includes('--type=gpu-process')) return 'webview2-gpu';
+    if (command.includes('--type=')) return 'webview2-utility';
+    return 'webview2-browser';
+  }
   if (command.includes('yesplaymusic-sidecar')) return 'sidecar';
   if (command.includes('yesplaymusic-tauri')) return 'host';
   if (command.includes('com.apple.WebKit.WebContent')) return 'webkit-content';

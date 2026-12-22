@@ -2,9 +2,10 @@ import { getAppStore } from '@/stores/accessor';
 import { fetchNeteaseLyrics } from '@/services/playbackSource';
 import { fetchTrackDetails } from '@/services/detailSource';
 import request from '@/utils/request';
+import { lyricKey, readWithRefresh } from '@/utils/cacheRefresh';
 import { mapTrackPlayableStatus } from '@/utils/common';
 import {
-  cacheTrackDetail,
+  cacheTrackDetails,
   getTrackDetailFromCache,
   cacheLyric,
   getLyricFromCache,
@@ -65,53 +66,35 @@ const decodeTrackDataResponse: Decoder<ApiResponse & { data: Track[] }> = (
 export function getTrackDetail(
   ids: number | string
 ): Promise<TrackCollectionResponse> {
-  const fetchLatest = () => {
-    // Typed sidecar endpoint (core::ncm), verbatim rows: the IndexedDB
-    // cache below and the read-time playability recompute stay untouched.
-    return fetchTrackDetails(String(ids)).then(data => {
-      data.songs.forEach(song => {
-        const privileges = data.privileges?.find(t => t.id === song.id);
-        cacheTrackDetail(song, privileges);
-      });
-      data.songs = mapTrackPlayableStatus(data.songs, data.privileges);
+  const list = String(ids);
+  return readWithRefresh(
+    ['track', list],
+    () => getTrackDetailFromCache(list.split(',')),
+    async () => {
+      const data = await fetchTrackDetails(list);
+      cacheTrackDetails(data.songs, data.privileges);
       return data;
-    });
-  };
-  fetchLatest();
-
-  let idsInArray = [String(ids)];
-  if (typeof ids === 'string') {
-    idsInArray = ids.split(',');
-  }
-
-  return (
-    getTrackDetailFromCache(idsInArray) as Promise<
-      TrackCollectionResponse | undefined
-    >
-  ).then(result => {
-    if (result) {
-      result.songs = mapTrackPlayableStatus(result.songs, result.privileges);
     }
-    return result ?? fetchLatest();
+  ).then(result => {
+    result.songs = mapTrackPlayableStatus(result.songs, result.privileges);
+    return result;
   });
 }
 
 export function getLyric(id: number): Promise<LyricsResponse> {
+  const key = lyricKey(id);
   const fetchLatest = () => {
     // Typed sidecar endpoint (core::ncm lyric_new), shared with the TUI.
     return fetchNeteaseLyrics(id).then(result => {
-      cacheLyric(id, result);
+      cacheLyric(key, result);
       return result;
     });
   };
 
-  // Background refresh only; failures surface on the foreground path below.
-  fetchLatest().catch(() => {});
-
-  return (getLyricFromCache(id) as Promise<LyricsResponse | undefined>).then(
-    result => {
-      return result ?? fetchLatest();
-    }
+  return readWithRefresh(
+    ['lyric', key],
+    () => getLyricFromCache(key),
+    fetchLatest
   );
 }
 
@@ -119,6 +102,7 @@ export function getCloudLyric(
   songId: number,
   userId: number
 ): Promise<LyricsResponse> {
+  const key = lyricKey(songId, userId);
   const fetchLatest = () => {
     return request<{ lrc?: string | { lyric?: string } }>(
       {
@@ -140,16 +124,16 @@ export function getCloudLyric(
       const lrc =
         typeof result.lrc === 'string' ? { lyric: result.lrc } : result.lrc;
       const normalized: LyricsResponse = lrc === undefined ? {} : { lrc };
-      cacheLyric(songId, normalized);
+      cacheLyric(key, normalized);
       return normalized;
     });
   };
 
-  fetchLatest();
-
-  return getLyricFromCache(songId).then(result => {
-    return result ?? fetchLatest();
-  });
+  return readWithRefresh(
+    ['lyric', key],
+    () => getLyricFromCache(key),
+    fetchLatest
+  );
 }
 
 export function topSong(

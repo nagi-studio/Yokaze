@@ -40,6 +40,7 @@ export default defineConfig(({ mode }) => {
       host: isTauri ? '127.0.0.1' : undefined,
       port: isTauri ? 1420 : Number(env.DEV_SERVER_PORT) || 8080,
       strictPort: isTauri,
+      watch: { ignored: ['**/src-tauri/**'] },
       proxy: {
         '^/api': {
           target: isTauri ? 'http://127.0.0.1:12754' : 'http://localhost:3000',

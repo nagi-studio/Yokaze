@@ -17,6 +17,7 @@ test('桌面播放控制事件使用同一组动作', () => {
     playPrevTrack: () => calls.push('previous'),
     switchRepeatMode: () => calls.push('repeat'),
     switchShuffle: () => calls.push('shuffle'),
+    syncPlayerInfo: (force: boolean) => calls.push(['sync', force]),
     seek: (position?: number) => {
       if (position === undefined) return 12;
       calls.push(['seek', position]);
@@ -67,6 +68,7 @@ test('桌面播放控制事件使用同一组动作', () => {
   emit('like');
   emit('rememberCloseAppOption', 'minimizeToTray');
   emit('sidecarUnavailable', '后台服务重启失败');
+  emit('sidecarReady');
 
   expect(calls).toEqual([
     ['route', '/settings'],
@@ -86,6 +88,7 @@ test('桌面播放控制事件使用同一组动作', () => {
     ['like', 42],
     ['settings', { key: 'closeAppOption', value: 'minimizeToTray' }],
     ['toast', '后台服务重启失败'],
+    ['sync', true],
   ]);
   expect(player.volume).toBe(1);
   expect(player.repeatMode).toBe('one');

@@ -32,9 +32,13 @@
     </div>
 
     <div class="load-more">
-      <ButtonTwoTone v-show="hasMore" color="grey" @click="fetchData">{{
-        $t('explore.loadMore')
-      }}</ButtonTwoTone>
+      <ButtonTwoTone
+        v-show="hasMore"
+        :disabled="loading"
+        color="grey"
+        @click="fetchData"
+        >{{ $t('explore.loadMore') }}</ButtonTwoTone
+      >
     </div>
   </div>
 </template>
@@ -42,6 +46,8 @@
 <script lang="ts">
 import { defineComponent } from 'vue';
 import { getTrackDetail } from '@/api/track';
+import { hydrateTrackPage } from '@/services/searchBatches';
+import { getAppStore } from '@/stores/accessor';
 import {
   searchAlbums,
   searchArtists,
@@ -94,6 +100,7 @@ export default defineComponent({
     return {
       show: false,
       hasMore: true,
+      loading: false,
       trackResults: [] as Track[],
       albumResults: [] as Album[],
       artistResults: [] as Artist[],
@@ -132,51 +139,55 @@ export default defineComponent({
     this.fetchData();
   },
   methods: {
-    fetchData() {
+    async fetchData() {
+      if (this.loading || !this.hasMore) return;
+      this.loading = true;
+      const path = this.$route.fullPath;
       const keywords = this.keywords;
       const options = { offset: this.resultLength };
-      // Every channel now pages against the server-reported total, which
-      // the legacy hasMore flag only approximated for two of them.
-      const finish = (accumulated: number, total: number) => {
-        this.hasMore = accumulated < total;
-        NProgress.done();
+      try {
+        const append = async <T>(
+          rows: T[],
+          request: Promise<{ items: T[]; total: number }>
+        ) => {
+          const page = await request;
+          rows.push(...page.items);
+          this.hasMore = page.items.length > 0 && rows.length < page.total;
+        };
+        switch (this.type) {
+          case 'musicVideos':
+            await append(this.mvResults, searchMusicVideos(keywords, options));
+            break;
+          case 'artists':
+            await append(this.artistResults, searchArtists(keywords, options));
+            break;
+          case 'albums':
+            await append(this.albumResults, searchAlbums(keywords, options));
+            break;
+          case 'tracks':
+            await append(this.trackResults, searchTracks(keywords, options));
+            void hydrateTrackPage(
+              this.trackResults,
+              options.offset,
+              getTrackDetail
+            );
+            break;
+          case 'playlists':
+            await append(
+              this.playlistResults,
+              searchPlaylists(keywords, options)
+            );
+            break;
+        }
+      } catch (error) {
+        if (this.$route.fullPath === path) {
+          getAppStore().showToast(`搜索失败：${String(error)}`);
+        }
+      } finally {
+        this.loading = false;
+        if (this.$route.fullPath === path) NProgress.done();
         this.show = true;
-      };
-      switch (this.type) {
-        case 'musicVideos':
-          return searchMusicVideos(keywords, options).then(page => {
-            this.mvResults.push(...page.items);
-            finish(this.mvResults.length, page.total);
-          });
-        case 'artists':
-          return searchArtists(keywords, options).then(page => {
-            this.artistResults.push(...page.items);
-            finish(this.artistResults.length, page.total);
-          });
-        case 'albums':
-          return searchAlbums(keywords, options).then(page => {
-            this.albumResults.push(...page.items);
-            finish(this.albumResults.length, page.total);
-          });
-        case 'tracks':
-          return searchTracks(keywords, options).then(page => {
-            this.trackResults.push(...page.items);
-            this.getTracksDetail();
-            finish(this.trackResults.length, page.total);
-          });
-        case 'playlists':
-          return searchPlaylists(keywords, options).then(page => {
-            this.playlistResults.push(...page.items);
-            finish(this.playlistResults.length, page.total);
-          });
       }
-    },
-    getTracksDetail() {
-      const trackIDs = this.trackResults.map(track => track.id);
-      if (trackIDs.length === 0) return;
-      getTrackDetail(trackIDs.join(',')).then(result => {
-        this.trackResults = result.songs;
-      });
     },
   },
 });

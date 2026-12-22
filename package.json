@@ -30,6 +30,7 @@
     "verify:tauri:updater-env": "bun scripts/verify-updater-release-env.mjs",
     "verify:tauri:version": "bun scripts/verify-tauri-version.mjs",
     "smoke:tauri": "bun scripts/smoke-tauri-local.mjs",
+    "smoke:tauri:dev:windows": "bun scripts/smoke-tauri-windows-dev.mjs",
     "smoke:tauri:core": "bun scripts/smoke-tauri-local.mjs --core-only",
     "smoke:tauri:supervisor": "bun scripts/smoke-tauri-supervisor.mjs",
     "build:sidecar": "bun scripts/build-rust-sidecar.mjs --release && bun scripts/build-sidecar-compliance.mjs",

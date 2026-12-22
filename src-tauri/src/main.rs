@@ -2558,6 +2558,9 @@ fn handle_sidecar_exit(app: AppHandle, config: SidecarLaunchConfig) {
                         let state = app.state::<SidecarState>();
                         if mark_replacement_ready_if_current(state.inner(), identity) {
                             println!("[sidecar] restart passed the health check");
+                            if let Err(error) = app.emit("desktop://sidecarReady", ()) {
+                                eprintln!("[sidecar] could not report restart: {error}");
+                            }
                             schedule_stable_restart_budget_reset(app.clone(), identity);
                         } else {
                             eprintln!(

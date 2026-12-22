@@ -4,6 +4,7 @@ import type { Table } from 'dexie';
 import { getAppStore, getAppStoreIfReady } from '@/stores/accessor';
 import { isTrustedTrackSource } from '@/utils/audioCacheIntegrity';
 import { createKeyedTaskPool, sumTrackSourceStats } from '@/utils/cacheStats';
+import { readTrackDetails, type TrackDetailRecord } from '@/utils/cacheRefresh';
 import { isCacheLimitExceeded } from '@/utils/cachePolicy';
 import { isDesktopRuntime } from '@/utils/runtime';
 import type { Track, TrackPrivilege } from '@/types/domain';
@@ -23,15 +24,8 @@ export interface TrackSourceRecord {
   createTime: number;
 }
 
-interface TrackDetailRecord {
-  id: number;
-  detail: Track;
-  privileges?: TrackPrivilege;
-  updateTime: number;
-}
-
 interface LyricRecord {
-  id: number;
+  id: number | string;
   lyrics: LyricsResponse;
   updateTime: number;
 }
@@ -45,7 +39,7 @@ interface AlbumRecord {
 class YesPlayMusicDatabase extends Dexie {
   trackSources!: Table<TrackSourceRecord, number>;
   trackDetail!: Table<TrackDetailRecord, number>;
-  lyric!: Table<LyricRecord, number>;
+  lyric!: Table<LyricRecord, number | string>;
   album!: Table<AlbumRecord, number>;
 
   constructor() {
@@ -244,65 +238,59 @@ export function readTrackSourceForMigration(
   return db.trackSources.get(id);
 }
 
-export function cacheTrackDetail(
-  track: Track,
-  privileges?: TrackPrivilege
-): void {
-  void db.trackDetail.put({
-    id: track.id,
-    detail: track,
-    ...(privileges === undefined ? {} : { privileges }),
-    updateTime: new Date().getTime(),
-  });
+function reportCacheWriteFailure(error: unknown) {
+  console.debug('[db] metadata cache write failed', error);
 }
 
-export function getTrackDetailFromCache(
-  ids: string[]
-): Promise<TrackCollectionResponse | undefined> {
-  return db.trackDetail
-    .filter(track => {
-      return ids.includes(String(track.id));
+export function cacheTrackDetails(
+  tracks: Track[],
+  privileges: TrackPrivilege[] = []
+) {
+  const byId = new Map(privileges.map(item => [item.id, item]));
+  const updateTime = Date.now();
+  const records = tracks.map(detail => {
+    const privilege = byId.get(detail.id);
+    return {
+      id: detail.id,
+      detail,
+      ...(privilege === undefined ? {} : { privileges: privilege }),
+      updateTime,
+    };
+  });
+  void db.trackDetail.bulkPut(records).catch(reportCacheWriteFailure);
+}
+
+export function getTrackDetailFromCache(ids: string[]) {
+  return readTrackDetails(ids, keys => db.trackDetail.bulkGet(keys));
+}
+
+export function cacheLyric(id: number | string, lyrics: LyricsResponse): void {
+  void db.lyric
+    .put({
+      id,
+      lyrics,
+      updateTime: new Date().getTime(),
     })
-    .toArray()
-    .then(tracks => {
-      const result: TrackCollectionResponse = { songs: [], privileges: [] };
-      ids.forEach(id => {
-        const one = tracks.find(t => String(t.id) === id);
-        if (one) {
-          result.songs.push(one.detail);
-          result.privileges?.push(one.privileges ?? { id: one.id });
-        }
-      });
-      if (result.songs.length !== ids.length) {
-        return undefined;
-      }
-      return result;
-    });
-}
-
-export function cacheLyric(id: number, lyrics: LyricsResponse): void {
-  void db.lyric.put({
-    id,
-    lyrics,
-    updateTime: new Date().getTime(),
-  });
+    .catch(reportCacheWriteFailure);
 }
 
 export function getLyricFromCache(
-  id: number
+  id: number | string
 ): Promise<LyricsResponse | undefined> {
-  return db.lyric.get(Number(id)).then(result => {
+  return db.lyric.get(id).then(result => {
     if (!result) return undefined;
     return result.lyrics;
   });
 }
 
 export function cacheAlbum(id: number, album: TrackCollectionResponse): void {
-  void db.album.put({
-    id: Number(id),
-    album,
-    updateTime: new Date().getTime(),
-  });
+  void db.album
+    .put({
+      id: Number(id),
+      album,
+      updateTime: new Date().getTime(),
+    })
+    .catch(reportCacheWriteFailure);
 }
 
 export function getAlbumFromCache(

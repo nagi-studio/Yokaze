@@ -6,12 +6,43 @@ import {
   collectProcessTree,
   parseMetricsArgs,
   parseProcessTable,
+  processRole,
+  windowsProcessTable,
   sanitizeSamples,
   summarizeSanitizedProcesses,
   summarizeProcesses,
   summarizeSamples,
   verifyPerformanceEvidence,
 } from '../scripts/lib/processMetrics.mjs';
+
+test('Windows 进程树按实际间隔计算 CPU，PID 重用不继承旧的 CPU 时间', () => {
+  const row = {
+    pid: 100,
+    ppid: 10,
+    birth: 500,
+    cpuTicks: 10_000_000,
+    rssKiB: 100,
+    command: 'msedgewebview2.exe',
+  };
+  const first = { at: 1000, rows: [row] };
+  const table = windowsProcessTable(first, {
+    at: 1500,
+    rows: [{ ...row, cpuTicks: 12_500_000 }],
+  });
+  expect(table[0]?.cpuPercent).toBe(50);
+  const reused = windowsProcessTable(first, {
+    at: 2000,
+    rows: [{ ...row, birth: 1500, cpuTicks: 1_000_000 }],
+  });
+  expect(reused[0]?.cpuPercent).toBe(10);
+  expect(reused[0]?.startedAt).toBe(new Date(1500).toISOString());
+  expect(processRole(row.command)).toBe('webview2-browser');
+  expect(processRole(row.command + ' --type=renderer')).toBe(
+    'webview2-renderer'
+  );
+  expect(processRole(row.command + ' --type=gpu-process')).toBe('webview2-gpu');
+  expect(processRole(row.command + ' --type=utility')).toBe('webview2-utility');
+});
 
 describe('性能采样参数', () => {
   test('只接受显式根 PID，避免误采样其他 Yokaze', () => {

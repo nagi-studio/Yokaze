@@ -145,8 +145,9 @@ export function mapTrackPlayableStatus<T extends Track>(
   tracks: T[],
   privileges: TrackPrivilege[] = []
 ): T[] {
+  const byId = new Map(privileges.map(item => [item.id, item]));
   return tracks.map(t => {
-    const privilege = privileges.find(item => item.id === t.id) ?? {};
+    const privilege = byId.get(t.id) ?? {};
     if (t.privilege) {
       Object.assign(t.privilege, privilege);
     } else {

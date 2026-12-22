@@ -20,6 +20,7 @@ interface DesktopEventPlayer {
   playPrevTrack(): unknown;
   switchRepeatMode(): unknown;
   switchShuffle(): unknown;
+  syncPlayerInfo(force: boolean): void;
   seek(): number;
   seek(position: number): number;
 }
@@ -69,6 +70,7 @@ export function createDesktopEventHandlers(
       if (where === 'back' || where === 'forward') self.goHistory(where);
     },
     nextUp: () => self.goToNextTracksPage(),
+    sidecarReady: () => player.syncPlayerInfo(true),
     sidecarUnavailable: message => {
       appStore.showToast(
         typeof message === 'string' && message.trim().length > 0

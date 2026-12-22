@@ -2,6 +2,7 @@ import request from '@/utils/request';
 import { mapTrackPlayableStatus } from '@/utils/common';
 import { fetchAlbumDetail } from '@/services/detailSource';
 import { cacheAlbum, getAlbumFromCache } from '@/utils/db';
+import { readWithRefresh } from '@/utils/cacheRefresh';
 import type { Album, Artist } from '@/types/domain';
 import type { TrackCollectionResponse, ApiResponse } from './types';
 import {
@@ -60,12 +61,10 @@ export function getAlbum(id: number): Promise<AlbumResponse> {
       return data;
     });
   };
-  fetchLatest();
-
-  return (getAlbumFromCache(id) as Promise<AlbumResponse | undefined>).then(
-    result => {
-      return result ?? fetchLatest();
-    }
+  return readWithRefresh(
+    ['album', id],
+    () => getAlbumFromCache(id) as Promise<AlbumResponse | undefined>,
+    fetchLatest
   );
 }
 

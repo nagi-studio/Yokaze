@@ -2,6 +2,11 @@
 import { realpathSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { release } from 'node:os';
+import {
+  sampleWindows,
+  windowsExecutable,
+} from './lib/windowsProcessMetrics.mjs';
 import {
   collectProcessTree,
   parseMetricsArgs,
@@ -30,13 +35,17 @@ function takeSample(options) {
   }
 
   const processes = parseProcessTable(new TextDecoder().decode(result.stdout));
+  return summarizeTree(options, processes, new Date().toISOString());
+}
+
+function summarizeTree(options, processes, at) {
   const tree = collectProcessTree(processes, options.pid, options.includePids);
   if (!tree.some(process => process.pid === options.pid)) {
     throw new Error(`根进程 ${options.pid} 不存在`);
   }
 
   return {
-    at: new Date().toISOString(),
+    at,
     rssMiB: tree.reduce((total, process) => total + process.rssKiB, 0) / 1024,
     cpuPercent: tree.reduce((total, process) => total + process.cpuPercent, 0),
     processes: tree,
@@ -62,6 +71,7 @@ function portableFileIdentity(identity) {
 }
 
 function osVersion() {
+  if (process.platform === 'win32') return release();
   const result = Bun.spawnSync(
     process.platform === 'darwin'
       ? ['sw_vers', '-productVersion']
@@ -73,6 +83,7 @@ function osVersion() {
 }
 
 function resolveRootExecutable(pid) {
+  if (process.platform === 'win32') return windowsExecutable(pid);
   if (process.platform === 'linux') {
     return realpathSync(`/proc/${pid}/exe`);
   }
@@ -120,10 +131,16 @@ async function main() {
   );
   const samples = [];
 
-  for (let index = 0; index < sampleCount; index += 1) {
-    samples.push(takeSample(options));
-    if (index + 1 < sampleCount) {
-      await sleep(options.intervalSeconds * 1000);
+  if (process.platform === 'win32') {
+    for (const { processes, at } of sampleWindows(options, sampleCount)) {
+      samples.push(summarizeTree(options, processes, at));
+    }
+  } else {
+    for (let index = 0; index < sampleCount; index += 1) {
+      samples.push(takeSample(options));
+      if (index + 1 < sampleCount) {
+        await sleep(options.intervalSeconds * 1000);
+      }
     }
   }
   const finishedAt = new Date().toISOString();

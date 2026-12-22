@@ -28,6 +28,8 @@ use yesplaymusic_core::cache::{
 
 const MAX_IMPORT_BODY_BYTES: usize = 513 * 1024 * 1024;
 const AUDIO_CODEC_HEADER: &str = "x-ypm-audio-codec";
+// Absorb short scheduling delays without tying playback to disk throughput.
+const CACHE_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[derive(Clone)]
 pub struct SharedCacheState {
@@ -484,30 +486,50 @@ async fn proxy_upstream(
     };
 
     let stream: UpstreamStream = Box::pin(upstream.bytes_stream());
+    let mut response = Response::new(proxy_body(stream, cache_sender));
+    *response.status_mut() = status;
+    copy_upstream_audio_headers(&upstream_headers, response.headers_mut());
+    response
+}
+
+fn proxy_body(
+    stream: UpstreamStream,
+    cache_sender: Option<mpsc::Sender<CacheWriteMessage>>,
+) -> Body {
     let body_stream = futures_util::stream::try_unfold(
         (stream, cache_sender),
-        |(mut stream, sender)| async move {
+        |(mut stream, mut sender)| async move {
             match stream.next().await {
                 Some(Ok(chunk)) => {
-                    if let Some(sender) = sender.as_ref() {
-                        let _ = sender.send(CacheWriteMessage::Chunk(chunk.clone())).await;
+                    if let Some(tx) = &sender {
+                        if tx
+                            .send_timeout(
+                                CacheWriteMessage::Chunk(chunk.clone()),
+                                CACHE_QUEUE_TIMEOUT,
+                            )
+                            .await
+                            .is_err()
+                        {
+                            // Only Complete can publish. Disconnect after a missed chunk.
+                            tracing::debug!("abandoning stalled or closed audio cache writer");
+                            sender = None;
+                        }
                     }
                     Ok(Some((chunk, (stream, sender))))
                 }
                 Some(Err(error)) => Err(io::Error::other(error)),
                 None => {
                     if let Some(sender) = sender {
-                        let _ = sender.send(CacheWriteMessage::Complete).await;
+                        let _ = sender
+                            .send_timeout(CacheWriteMessage::Complete, CACHE_QUEUE_TIMEOUT)
+                            .await;
                     }
                     Ok(None)
                 }
             }
         },
     );
-    let mut response = Response::new(Body::from_stream(body_stream));
-    *response.status_mut() = status;
-    copy_upstream_audio_headers(&upstream_headers, response.headers_mut());
-    response
+    Body::from_stream(body_stream)
 }
 
 fn spawn_cache_writer(
@@ -791,6 +813,42 @@ mod tests {
         );
         assert_eq!(upstream_hits.load(Ordering::Relaxed), 0);
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_cache_cannot_block_playback_or_commit_partial_audio() {
+        use tokio::time::{timeout, Duration};
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let chunks = [b"first".as_slice(), b"second", b"last"];
+        let stream = futures_util::stream::iter(chunks.map(|part| Ok(Bytes::from_static(part))));
+        let body = proxy_body(Box::pin(stream), Some(tx));
+        // The first chunk fills the queue and the writer never drains it.
+        let audio = timeout(Duration::from_secs(1), to_bytes(body, 64))
+            .await
+            .expect("a slow cache writer blocked playback")
+            .unwrap();
+        assert_eq!(audio, "firstsecondlast");
+        assert!(
+            matches!(rx.recv().await, Some(CacheWriteMessage::Chunk(chunk)) if chunk == "first")
+        );
+        assert!(rx.recv().await.is_none(), "must not publish a partial file");
+    }
+
+    #[tokio::test]
+    async fn full_queue_at_eof_does_not_block_or_publish() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let stream = futures_util::stream::iter([Ok(Bytes::from_static(b"single"))]);
+        let audio = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            to_bytes(proxy_body(Box::pin(stream), Some(tx)), 64),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(audio, "single");
+        assert!(matches!(rx.recv().await, Some(CacheWriteMessage::Chunk(_))));
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test]

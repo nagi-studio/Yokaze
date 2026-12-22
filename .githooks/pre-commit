@@ -6,7 +6,14 @@
 set -e
 
 echo "[pre-commit] bun test"
-bun test
+# Git for Windows puts GNU tar first. It misreads drive letters in Bun's
+# absolute archive paths, so use the native tar for this test process.
+if [ "${OS:-}" = Windows_NT ] && command -v cygpath >/dev/null 2>&1; then
+  system32="$(cygpath -u "$SYSTEMROOT")/System32"
+  PATH="$system32:$PATH" bun test
+else
+  bun test
+fi
 
 echo "[pre-commit] typecheck"
 bun run typecheck

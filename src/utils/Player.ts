@@ -1,5 +1,6 @@
 import { getAlbum } from '@/api/album';
 import { nativeFetch } from '@/utils/nativeFetch';
+import { createPlayerSync } from '@/utils/playerSync';
 import { getArtist } from '@/api/artist';
 import { trackScrobble, trackUpdateNowPlaying } from '@/api/lastfm';
 import { fetchPersonalFM } from '@/services/fmSource';
@@ -200,6 +201,7 @@ export default class Player {
   createdBlobRecords: string[];
   _howler: Howl | null;
   declare _initialized: boolean;
+  declare readonly _playerSync: ReturnType<typeof createPlayerSync>;
   declare readonly _trackSwitchGuard: Readonly<TrackSwitchGuard>;
   declare _pendingSeekCancel: (() => void) | null;
   declare _currentSourceMeta: CurrentSourceMeta | null;
@@ -255,6 +257,26 @@ export default class Player {
       enumerable: false,
       value: false,
       writable: true,
+    });
+
+    Object.defineProperty(this, '_playerSync', {
+      enumerable: false,
+      value: markRaw(
+        createPlayerSync(
+          position =>
+            localStorage.setItem('playerCurrentTrackTime', String(position)),
+          isDesktopRuntime
+            ? async snapshot => {
+                const response = await nativeFetch('/api/native/player-info', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(snapshot),
+                });
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+              }
+            : null
+        )
+      ),
     });
 
     Object.defineProperty(this, '_trackSwitchGuard', {
@@ -464,28 +486,29 @@ export default class Player {
   }
   _setPlaying(isPlaying: boolean): void {
     this._playing = isPlaying;
+    this.syncPlayerInfo();
+  }
+  syncPlayerInfo(force = false) {
+    if (this._howler !== null && !this._seeking) {
+      this._progress = this._howler.seek();
+      this._playerSync.persist(this._progress);
+    }
+    this._publishPlayerInfo(force);
+  }
+  _publishPlayerInfo(force = false) {
+    this._playerSync.sync(
+      {
+        currentTrack: this._isPersonalFM
+          ? this._personalFMTrack
+          : this._currentTrack,
+        progress: this._progress,
+        playing: this._playing,
+      },
+      force
+    );
   }
   _setIntervals() {
-    // TODO: Avoid overwriting progress changed outside this timer.
-    setInterval(() => {
-      if (this._howler !== null && !this._seeking) {
-        this._progress = this._howler.seek();
-        localStorage.setItem('playerCurrentTrackTime', String(this._progress));
-      }
-      if (isDesktopRuntime) {
-        void nativeFetch('/api/native/player-info', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            currentTrack: this._isPersonalFM
-              ? this._personalFMTrack
-              : this._currentTrack,
-            progress: this._progress,
-            playing: this._playing,
-          }),
-        }).catch(() => undefined);
-      }
-    }, 1000);
+    setInterval(() => this.syncPlayerInfo(), 1000);
   }
   _getNextTrack(): [number | undefined, number] {
     if (this._playNextList.length > 0) {
@@ -950,7 +973,7 @@ export default class Player {
         Howler.unload();
         this._progress = 0;
         this._audioDuration = 0;
-        localStorage.setItem('playerCurrentTrackTime', '0');
+        this._playerSync.persist(0);
         if (this._playing) this._setPlaying(false);
       },
       loadTrack: () =>
@@ -961,6 +984,7 @@ export default class Player {
         }),
       commitTrack: track => {
         this._currentTrack = track;
+        this.syncPlayerInfo();
         this._updateMediaSessionMetaData(track);
         // Start artwork prefetch before source resolution completes.
         this._warmUpcomingArtwork();
@@ -1417,6 +1441,8 @@ export default class Player {
       this._progress = actualPosition;
       this._seeking = false;
       this._pendingSeekCancel = null;
+      this._playerSync.persist(actualPosition);
+      this._publishPlayerInfo();
       if (isDesktopRuntime) {
         void sendDesktop('mediaSeeked', actualPosition);
       }

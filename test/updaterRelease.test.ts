@@ -600,7 +600,11 @@ test('installed smoke canonicalizes symlinked launch paths before Tauri resolves
   try {
     const executable = path.join(realRoot, 'yesplaymusic-tauri');
     await writeFile(executable, 'artifact');
-    await symlink(realRoot, aliasRoot, 'dir');
+    await symlink(
+      realRoot,
+      aliasRoot,
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
 
     expect(
       resolveTauriSmokeExecutable({

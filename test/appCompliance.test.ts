@@ -5,6 +5,7 @@ import {
   mkdtemp,
   readFile,
   rm,
+  rmdir,
   symlink,
   writeFile,
 } from 'node:fs/promises';
@@ -293,15 +294,27 @@ describe('Tauri host and renderer distribution notices', () => {
     ).resolves.toContain('nested-0');
 
     const nestedTarget = path.join(root, 'nested-target');
-    await writeFile(nestedTarget, 'target');
-    await symlink(nestedTarget, path.join(outputDirectory, 'nested-link'));
+    const nestedLink = path.join(outputDirectory, 'nested-link');
+    if (process.platform === 'win32') {
+      // Junctions exercise the reparse point checks without requiring elevation.
+      await mkdir(nestedTarget);
+      await symlink(nestedTarget, nestedLink, 'junction');
+    } else {
+      await writeFile(nestedTarget, 'target');
+      await symlink(nestedTarget, nestedLink);
+    }
     await expect(verifyAppComplianceDirectory(outputDirectory)).rejects.toThrow(
       'symbolic link'
     );
-    await rm(path.join(outputDirectory, 'nested-link'));
+    if (process.platform === 'win32') await rmdir(nestedLink);
+    else await rm(nestedLink);
 
     const linkedDirectory = path.join(root, 'linked-app-compliance');
-    await symlink(outputDirectory, linkedDirectory);
+    await symlink(
+      outputDirectory,
+      linkedDirectory,
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
     await expect(verifyAppComplianceDirectory(linkedDirectory)).rejects.toThrow(
       'real directory'
     );

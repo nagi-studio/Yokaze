@@ -130,7 +130,7 @@ function portAcceptsConnections(port, timeoutMs = 500) {
   });
 }
 
-async function assertPortStopped(port) {
+export async function assertPortStopped(port) {
   for (let attempt = 0; attempt < 20; attempt += 1) {
     if (!(await portAcceptsConnections(port))) return;
     await sleep(100);
@@ -231,7 +231,8 @@ async function main() {
   }
 
   let metricsOutput = '';
-  const supportsProcessMetrics = process.platform !== 'win32';
+  const supportsProcessMetrics =
+    process.platform !== 'win32' || process.argv.includes('--metrics');
   if (supportsProcessMetrics) {
     const metricsArgs = [
       'bun',

@@ -96,7 +96,10 @@ import {
   searchPlaylists,
   searchTracks,
 } from '@/services/searchSource';
-import { settleIndependentRequests } from '@/services/searchBatches';
+import {
+  hydrateTrackPage,
+  settleIndependentRequests,
+} from '@/services/searchBatches';
 import NProgress from 'nprogress';
 
 import TrackList from '@/components/TrackList.vue';
@@ -154,12 +157,8 @@ export default defineComponent({
       );
     },
   },
-  watch: {
-    keywords(newKeywords: string) {
-      if (newKeywords.length === 0) return;
-      this.getData();
-    },
-  },
+  // App keys cached pages by fullPath. A route watcher would also run on
+  // every inactive search page and fetch the new query multiple times.
   created() {
     this.getData();
   },
@@ -197,16 +196,21 @@ export default defineComponent({
       }
     },
     getData() {
+      const path = this.$route.fullPath;
+      const isActive = () => this.$route.fullPath === path;
+      if (!this.keywords) {
+        this.show = true;
+        NProgress.done();
+        return;
+      }
       setTimeout(() => {
-        if (!this.show) NProgress.start();
+        if (!this.show && isActive()) NProgress.start();
       }, 1000);
       this.show = false;
 
       const requestAll = (requests: Array<Promise<SearchBatch>>) => {
-        const keywords = this.keywords;
         settleIndependentRequests(requests)
           .then(({ values, errors }) => {
-            if (keywords != this.keywords) return;
             values.forEach(batch => {
               switch (batch.type) {
                 case 'musicVideos':
@@ -220,20 +224,23 @@ export default defineComponent({
                   break;
                 case 'tracks':
                   this.tracks = batch.tracks ?? [];
-                  this.getTracksDetail();
+                  void hydrateTrackPage(this.tracks, 0, getTrackDetail);
                   break;
                 case 'playlists':
                   this.playlists = batch.playlists ?? [];
                   break;
               }
             });
-            NProgress.done();
             this.show = true;
+            if (!isActive()) return;
+            NProgress.done();
             if (errors.length > 0) {
               this.showToast(`部分搜索失败：${String(errors[0])}`);
             }
           })
           .catch((error: unknown) => {
+            this.show = true;
+            if (!isActive()) return;
             NProgress.done();
             this.showToast(`搜索失败：${String(error)}`);
           });
@@ -248,13 +255,6 @@ export default defineComponent({
 
       requestAll(requests);
       requestAll(requests2);
-    },
-    getTracksDetail() {
-      const trackIDs = this.tracks.map(t => t.id);
-      if (trackIDs.length === 0) return;
-      getTrackDetail(trackIDs.join(',')).then(result => {
-        this.tracks = result.songs;
-      });
     },
   },
 });
