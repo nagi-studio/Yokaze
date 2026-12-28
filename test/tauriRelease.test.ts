@@ -138,6 +138,11 @@ test('Ubuntu CI 构建 AppImage、deb 并把 tag updater 交给 release job', ()
   expect(linuxJob).toContain('bundle/appimage/*.AppImage');
   expect(linuxJob).toContain('bundle/deb/*.deb');
   expect(linuxJob).toContain('squashfs-tools');
+  expect(linuxJob).toContain('gstreamer1.0-plugins-base');
+  expect(linuxJob).toContain('gstreamer1.0-plugins-good');
+  expect(packageJson.scripts['build:tauri:linux']).toContain(
+    'patch-linux-appimage.mjs'
+  );
   expect(linuxJob).toContain(
     'verify-packaged-app-compliance.mjs linux-x86_64-appimage'
   );

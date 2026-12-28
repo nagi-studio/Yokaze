@@ -27,7 +27,7 @@ export const UPDATER_BUILD_PLANS = Object.freeze({
   'linux-x86_64': {
     targetTriple: 'x86_64-unknown-linux-gnu',
     args: ['--verbose', '--bundles', 'deb,appimage', '--ci'],
-    afterBuild: [],
+    afterBuild: [['scripts/patch-linux-appimage.mjs']],
   },
 });
 
