@@ -283,7 +283,8 @@ test('只匹配打包进来的 libwayland 运行库', () => {
   expect(isBundledWaylandLibrary('libgstreamer-1.0.so.0')).toBe(false);
 });
 
-test('把 wayland 单独回退，GLib/GStreamer 依赖移入回退目录并生成系统优先的 AppRun', async () => {
+// Mock ldd returns POSIX paths; collectLddLibraries parses Linux ldd output only.
+linuxTest('把 wayland 单独回退，GLib/GStreamer 依赖移入回退目录并生成系统优先的 AppRun', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'yokaze-appimage-patch-'));
   const artifactPath = path.join(root, 'Yokaze_0.14.1_amd64.AppImage');
   const calls: string[][] = [];
