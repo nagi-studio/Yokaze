@@ -20,7 +20,7 @@
     "build:tauri:macos:updater": "bun scripts/build-tauri-updater.mjs darwin-aarch64",
     "build:tauri:windows": "tauri build --target x86_64-pc-windows-msvc --bundles nsis --ci",
     "build:tauri:windows:updater": "bun scripts/build-tauri-updater.mjs windows-x86_64",
-    "build:tauri:linux": "tauri build --verbose --target x86_64-unknown-linux-gnu --bundles deb,appimage --ci",
+    "build:tauri:linux": "tauri build --verbose --target x86_64-unknown-linux-gnu --bundles deb,appimage --ci && bun scripts/patch-linux-appimage.mjs",
     "build:tauri:linux:updater": "bun scripts/build-tauri-updater.mjs linux-x86_64",
     "build:tauri:release": "bun scripts/build-tauri-updater.mjs darwin-aarch64 --developer-id",
     "sign:tauri:local": "bun scripts/sign-tauri-local.mjs",

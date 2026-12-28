@@ -101,7 +101,7 @@ test('七条打包路径统一走同一个 beforeBuild wrapper', () => {
     'build:tauri:windows:updater':
       'bun scripts/build-tauri-updater.mjs windows-x86_64',
     'build:tauri:linux':
-      'tauri build --verbose --target x86_64-unknown-linux-gnu --bundles deb,appimage --ci',
+      'tauri build --verbose --target x86_64-unknown-linux-gnu --bundles deb,appimage --ci && bun scripts/patch-linux-appimage.mjs',
     'build:tauri:linux:updater':
       'bun scripts/build-tauri-updater.mjs linux-x86_64',
   });

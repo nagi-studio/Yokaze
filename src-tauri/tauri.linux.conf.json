@@ -3,6 +3,9 @@
   "bundle": {
     "targets": ["appimage", "deb"],
     "linux": {
+      "appimage": {
+        "bundleMediaFramework": true
+      },
       "deb": {
         "depends": ["libayatana-appindicator3-1"]
       }

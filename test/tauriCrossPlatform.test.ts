@@ -168,7 +168,9 @@ describe('Tauri 本机安装包', () => {
     expect(windowsConfig.bundle.targets).toEqual(['nsis']);
     expect(windowsConfig.bundle.windows.nsis.installMode).toBe('currentUser');
     expect(linuxConfig.bundle.targets).toEqual(['appimage', 'deb']);
-    expect(linuxConfig.bundle.linux.appimage).toBeUndefined();
+    expect(linuxConfig.bundle.linux.appimage).toEqual({
+      bundleMediaFramework: true,
+    });
     expect(linuxConfig.bundle.linux.deb.files).toBeUndefined();
     // Tray icons dlopen the appindicator library; apt must install it with the deb.
     expect(linuxConfig.bundle.linux.deb.depends).toEqual([
