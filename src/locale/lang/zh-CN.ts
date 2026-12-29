@@ -273,6 +273,7 @@ export default {
         title: '音源搜索模式',
         fast: '速度优先',
         order: '顺序优先',
+        quality: '音质优先（网易云 + QQ）',
       },
       cookie: {
         joox: 'Joox 引擎的 Cookie',

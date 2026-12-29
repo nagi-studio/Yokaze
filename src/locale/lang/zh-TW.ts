@@ -273,6 +273,7 @@ export default {
         title: '音源搜尋模式',
         fast: '速度優先',
         order: '順序優先',
+        quality: '音質優先（網易雲 + QQ）',
       },
       cookie: {
         joox: 'Joox 引擎的 Cookie',

@@ -1,4 +1,5 @@
 import {
+  getCachedAudioQuality,
   createRemoteAudioSource,
   inferAudioFormatFromUrl,
   normalizeAudioFormat,
@@ -213,6 +214,7 @@ export async function findSharedCachedAudio(
   const codec = normalizeCodec(response.headers.get('x-ypm-audio-codec'));
   return createRemoteAudioSource(url, {
     origin: 'cache',
+    actualBitrate: Number(response.headers.get('x-ypm-audio-bitrate')),
     ...(codec === null ? {} : { format: codec }),
   });
 }
@@ -222,19 +224,24 @@ export async function createSharedAudioProxy(
 ): Promise<AudioSource> {
   await settingsQueue;
   const quality = normalizeSharedCacheQuality(options.quality);
-  const codec = normalizeCodec(options.format, options.source) ?? 'mp3';
+  const codec = normalizeCodec(options.format, options.source);
   const params = new URLSearchParams({
     quality: String(quality),
     source: options.source,
-    codec,
-    actualBitrate: String(options.actualBitrate),
-    cache: String(options.cache),
+    cache: String(options.cache && codec !== null),
   });
+  if (codec) params.set('codec', codec);
+  if (options.actualBitrate > 0)
+    params.set('actualBitrate', String(options.actualBitrate));
+  else if (options.track.dt) params.set('durationMs', String(options.track.dt));
   return createRemoteAudioSource(
     `/api/native/shared-cache/audio/${options.track.id}?${params}`,
     {
       origin: options.origin,
-      format: codec,
+      directUrl: options.source,
+      format: codec ?? options.format,
+      fallbackFormat: 'mp3',
+      actualBitrate: options.actualBitrate,
       ...(options.provider === undefined ? {} : { provider: options.provider }),
       ...(options.excludedProviders === undefined
         ? {}
@@ -308,7 +315,7 @@ async function importSharedCacheRecord(
     body,
   });
   if (!response.ok) throw responseError(response, 'shared cache import');
-  return true;
+  return response.status === 201;
 }
 
 export async function importTrackIntoSharedCache(
@@ -368,19 +375,17 @@ export async function migrateIndexedDbTracksToSharedCache({
     // blob under the current musicQuality setting used to overwrite the
     // terminal edition's lossless entry for the same track (ON CONFLICT
     // DO UPDATE on the sidecar side).
-    const qualityTier =
-      record === undefined
-        ? null
-        : sharedCacheQualityFromBitrate(record.bitRate);
-    const imported =
-      record === undefined || qualityTier === null
-        ? false
-        : await importSharedCacheRecord(
-            record,
-            qualityTier,
-            sniffAudioFormat(record.source),
-            fetcher
-          );
+    let imported = false;
+    if (record) {
+      const { format, actualBitrate } = getCachedAudioQuality(record);
+      const tier =
+        format === 'flac'
+          ? 350000
+          : sharedCacheQualityFromBitrate(actualBitrate);
+      if (tier && actualBitrate > 0) {
+        imported = await importSharedCacheRecord(record, tier, format, fetcher);
+      }
+    }
     progress.completed += 1;
     if (imported) progress.imported += 1;
     else progress.skipped += 1;

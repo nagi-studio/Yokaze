@@ -16,6 +16,36 @@ import {
 import type { TrackSourceRecord } from '../src/utils/db';
 
 describe('GUI 共享歌曲缓存协议', () => {
+  test('QQ 无损不伪造码率，代理可按字节数和时长估算，缓存命中带回码率', async () => {
+    const proxy = await createSharedAudioProxy({
+      track: { id: 42, dt: 222000 },
+      quality: 'flac',
+      source: 'https://audio.example/F000test.flac',
+      actualBitrate: 0,
+      cache: true,
+      origin: 'unm',
+      provider: 'qq',
+    });
+    const params = new URL(proxy.url, 'http://127.0.0.1:28232').searchParams;
+    expect(params.get('codec')).toBe('flac');
+    expect(params.get('durationMs')).toBe('222000');
+    expect(params.has('actualBitrate')).toBe(false);
+    expect(proxy.directUrl).toBe('https://audio.example/F000test.flac');
+    const hit = await findSharedCachedAudio(
+      42,
+      'flac',
+      async () =>
+        new Response(null, {
+          headers: {
+            'x-ypm-audio-codec': 'flac',
+            'x-ypm-audio-bitrate': '823456',
+          },
+        })
+    );
+    expect(hit?.actualBitrate).toBe(823456);
+    expect(hit?.format).toBe('flac');
+  });
+
   test('默认音质值映射到 core 支持的强类型档位', () => {
     expect(normalizeSharedCacheQuality(128000)).toBe(128000);
     expect(normalizeSharedCacheQuality(192000)).toBe(192000);
@@ -173,6 +203,31 @@ function memoryStorage(): {
 }
 
 describe('IndexedDB 迁移的音质档位', () => {
+  test('共享缓存已有更好的副本时，迁移按跳过计数', async () => {
+    const result = await migrateIndexedDbTracksToSharedCache({
+      storage: memoryStorage(),
+      onProgress: () => {},
+      listIds: async () => [42],
+      readRecord: async id => migrationRecord({ id }),
+      fetcher: async () => new Response(null, { status: 204 }),
+    });
+    expect(result).toEqual({ total: 1, completed: 1, imported: 0, skipped: 1 });
+  });
+
+  test('缺少曲长时不把旧 QQ 无损的 128k 占位值写进共享库', async () => {
+    const result = await migrateIndexedDbTracksToSharedCache({
+      storage: memoryStorage(),
+      onProgress: () => {},
+      listIds: async () => [42],
+      readRecord: async id =>
+        migrationRecord({ id, from: 'unm:qq', source: flacBuffer() }),
+      fetcher: async () => {
+        throw new Error('unexpected import');
+      },
+    });
+    expect(result.skipped).toBe(1);
+  });
+
   test('码率映射到规范档位，未知码率返回 null', () => {
     expect(sharedCacheQualityFromBitrate(96000)).toBe(128000);
     expect(sharedCacheQualityFromBitrate(128000)).toBe(128000);
@@ -196,7 +251,7 @@ describe('IndexedDB 迁移的音质档位', () => {
           imports.push(JSON.parse(metadata) as Record<string, unknown>);
         }
       }
-      return new Response(null, { status: 204 });
+      return new Response(null, { status: 201 });
     };
 
     const result = await migrateIndexedDbTracksToSharedCache({
@@ -233,7 +288,7 @@ describe('IndexedDB 迁移的音质档位', () => {
           imports.push(JSON.parse(metadata) as Record<string, unknown>);
         }
       }
-      return new Response(null, { status: 204 });
+      return new Response(null, { status: 201 });
     };
 
     await migrateIndexedDbTracksToSharedCache({

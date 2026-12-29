@@ -274,6 +274,7 @@ export default {
         title: 'Audio Search Mode',
         fast: 'Speed Priority',
         order: 'Order Priority',
+        quality: 'Quality first (NetEase + QQ)',
       },
       cookie: {
         joox: 'Cookie for Joox use',

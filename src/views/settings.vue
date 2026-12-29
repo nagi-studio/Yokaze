@@ -1163,6 +1163,10 @@ export default defineComponent({
           value: 'order-first',
           label: String(this.$t('settings.unm.searchMode.order')),
         },
+        {
+          value: 'quality-first',
+          label: String(this.$t('settings.unm.searchMode.quality')),
+        },
       ];
     },
     closeAppOptionOptions(): SelectOption[] {

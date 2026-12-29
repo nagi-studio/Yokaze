@@ -21,18 +21,28 @@ const AUDIO_MIME_TYPES: Record<string, string> = {
   webm: 'audio/webm',
 };
 
-export interface AudioSource<TUrl = string> extends Record<string, unknown> {
+export interface AudioQuality {
+  format: string | null;
+  actualBitrate?: number;
+}
+
+export interface AudioSource<TUrl = string>
+  extends Record<string, unknown>,
+    AudioQuality {
   url: TUrl;
   origin: string;
-  format: string | null;
   mimeType: string | null;
+  retry?: () => Promise<AudioSource | null>;
+  directUrl?: string;
   provider?: string;
   excludedProviders?: string[];
   cacheAfterLoad?: (() => unknown | Promise<unknown>) | null;
 }
 
 export interface RemoteAudioSourceOptions {
+  directUrl?: string;
   origin?: string;
+  actualBitrate?: number;
   format?: unknown;
   fallbackFormat?: unknown;
   provider?: string;
@@ -116,8 +126,142 @@ export function inferAudioFormatFromUrl(url: unknown): string | null {
   if (typeof url !== 'string') return null;
   const dataMime = /^data:audio\/([^;,]+)/i.exec(url)?.[1];
   if (dataMime) return normalizeAudioFormat(dataMime);
-  const extension = /\.([a-z0-9]+)(?:$|[?#])/i.exec(url)?.[1];
+  const extension = /\.([a-z0-9]+)$/i.exec(url.split(/[?#]/, 1)[0]!)?.[1];
   return normalizeAudioFormat(extension);
+}
+
+export function averageBitrate(bytes: number, durationMs?: number): number {
+  if (
+    durationMs === undefined ||
+    !Number.isFinite(durationMs) ||
+    durationMs <= 0
+  ) {
+    return 0;
+  }
+  return Math.round((bytes * 8000) / durationMs);
+}
+
+export function getCachedAudioQuality(
+  record: { source: ArrayBuffer; bitRate: number; from: string },
+  durationMs?: number
+): { format: string | null; actualBitrate: number } {
+  const { source, bitRate, from } = record;
+  const format = sniffAudioFormat(source);
+  const legacyPlaceholder =
+    bitRate === 128_000 &&
+    ((from === 'unm:qq' && format === 'flac') || from === 'unm:bilibili');
+  return {
+    format,
+    actualBitrate:
+      bitRate === 0 || legacyPlaceholder
+        ? averageBitrate(source.byteLength, durationMs)
+        : bitRate,
+  };
+}
+
+export function unblockedQuality(provider: string, url: string): AudioQuality {
+  const format = inferAudioFormatFromUrl(url);
+  // QQ echoes the requested filename even when the granted path is different.
+  if (provider === 'qq' && format === 'mp3') {
+    const prefix = /\/(M800|M500)[\da-z]+\.mp3$/i.exec(
+      url.split(/[?#]/, 1)[0]!
+    )?.[1];
+    if (prefix)
+      return {
+        format,
+        actualBitrate: prefix.toUpperCase() === 'M800' ? 320000 : 128000,
+      };
+  }
+  return { format };
+}
+
+export function isBetterAudio(
+  candidate: AudioQuality,
+  current: AudioQuality
+): boolean {
+  if (!candidate.format || !current.format) return false;
+  // FLAC bitrate varies with the recording. Lossy bitrates compare only within a codec.
+  if (candidate.format === 'flac') return current.format !== 'flac';
+  const currentKbps = Math.round((current.actualBitrate ?? 0) / 1000);
+  return (
+    candidate.format === current.format &&
+    currentKbps > 0 &&
+    Math.round((candidate.actualBitrate ?? 0) / 1000) > currentKbps
+  );
+}
+
+export function meetsQuality(
+  audio: AudioQuality,
+  requested: number | 'flac'
+): boolean {
+  if (audio.format === 'flac') return true;
+  return (
+    requested !== 'flac' &&
+    requested <= 320000 &&
+    Math.round((audio.actualBitrate ?? 0) / 1000) >= requested / 1000
+  );
+}
+
+// Start the grace period at the first playable result, never at the first miss.
+export async function choosePlaybackSource(
+  native: Promise<AudioSource | null>,
+  qq: Promise<AudioSource | null>,
+  cached: AudioSource | null,
+  otherProviders: () => Promise<AudioSource | null>,
+  waitMs = 1500
+): Promise<AudioSource | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = () =>
+    new Promise<null>(resolve => {
+      timer = setTimeout(() => resolve(null), waitMs);
+    });
+  const results: {
+    primary?: AudioSource | null;
+    alternate?: AudioSource | null;
+  } = {};
+  const a = native.then(value => (results.primary = value));
+  const b = qq.then(value => (results.alternate = value));
+  const both = Promise.all([a, b]);
+  try {
+    const first = cached ?? (await Promise.race([a, b]));
+    if (!first) {
+      await both;
+    } else {
+      const ready = a.then(source =>
+        source?.format === 'flac' ? undefined : both
+      );
+      await Promise.race([ready, deadline()]);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+  const { primary, alternate } = results;
+  const ready = [primary, alternate].filter(
+    (source): source is AudioSource => !!source
+  );
+  if (primary && alternate && isBetterAudio(alternate, primary))
+    ready.reverse();
+
+  // A failed upgrade should fall back to the local copy before waiting on a slow provider.
+  const attempts: Array<AudioSource | Promise<AudioSource | null>> = cached
+    ? [
+        ...ready.filter(s => isBetterAudio(s, cached)),
+        cached,
+        ...ready.filter(s => !isBetterAudio(s, cached)),
+      ]
+    : ready;
+  if (primary === undefined) attempts.push(native);
+  if (alternate === undefined) attempts.push(qq);
+  const next = async (): Promise<AudioSource | null> => {
+    while (attempts.length) {
+      const source = await attempts.shift();
+      if (!source) continue;
+      source.retry = next;
+      return source;
+    }
+    return otherProviders();
+  };
+  return next();
 }
 
 export function createBlobAudioSource<TUrl = string>(
