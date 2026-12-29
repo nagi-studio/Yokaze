@@ -14,7 +14,6 @@ import {
   deleteTrackSource,
   getTrackDetailFromCache,
   getTrackSource,
-  hasTrackSource,
 } from '@/utils/db';
 import { revokeBlobURLs } from '@/utils/cacheStats';
 import { Howl, Howler } from 'howler';
@@ -33,12 +32,17 @@ import { isDesktopRuntime } from '@/utils/runtime';
 import { requestUnblockedSong } from '@/services/unblockMusicTransport';
 import { reportNeteaseScrobble } from '@/utils/scrobbleReport';
 import {
+  averageBitrate,
+  getCachedAudioQuality,
   createBlobAudioSource,
   createRemoteAudioSource,
+  choosePlaybackSource,
   discardFailedCache,
   isCacheCorruptionError,
+  meetsQuality,
   resolveAudioSource,
   toHowlSourceOptions,
+  unblockedQuality,
 } from '@/utils/audioSource';
 import { resolveNeteasePlaybackSource } from '@/services/playbackSource';
 import {
@@ -691,7 +695,20 @@ export default class Player {
     }
 
     let fallback: AudioSource | null | undefined;
-    if (failedSource.origin === 'unm' && failedSource.provider) {
+    if (failedSource.directUrl && isSharedAudioProxyURL(failedSource.url)) {
+      fallback = { ...failedSource, url: failedSource.directUrl };
+    } else if (failedSource.retry) {
+      fallback = await failedSource.retry();
+      // Parallel resolution may have wrapped both URLs before the proxy failed.
+      if (
+        fallback?.directUrl &&
+        !(await shouldUseSharedAudioProxy(
+          getAppStore().settings.shareCacheWithYpm
+        ))
+      ) {
+        fallback = { ...fallback, url: fallback.directUrl };
+      }
+    } else if (failedSource.origin === 'unm' && failedSource.provider) {
       const excludedProviders = new Set(failedSource.excludedProviders || []);
       if (!excludedProviders.has(failedSource.provider)) {
         excludedProviders.add(failedSource.provider);
@@ -757,28 +774,28 @@ export default class Player {
       origin
     );
 
-    // Clean up the previous object URLs since we've created a new one.
-    // Revoke object URLs can release the memory taken by a Blob,
-    // which occupied a large proportion of memory.
-    revokeBlobURLs(this.createdBlobRecords, url => URL.revokeObjectURL(url));
-
-    // Then, we replace the createBlobRecords with new one with
-    // our newly created object URL.
-    this.createdBlobRecords = [source.url];
+    // A late Bilibili result must not revoke the local fallback for this track.
+    this.createdBlobRecords.push(source.url);
 
     return source;
   }
-  async _getAudioSourceFromCache(id: string): Promise<AudioSource | null> {
+  async _getAudioSourceFromCache(track: Track): Promise<AudioSource | null> {
     const settings = getAppStore().settings;
     if (settings.shareCacheWithYpm) {
       const shared = await findSharedCachedAudio(
-        Number(id),
+        track.id,
         settings.musicQuality
       );
       if (shared) return shared;
     }
-    const track = await getTrackSource(id);
-    return track ? this._getAudioSourceBlobURL(track.source, 'cache') : null;
+    const record = await getTrackSource(track.id);
+    if (!record) return null;
+    const source = this._getAudioSourceBlobURL(record.source, 'cache');
+    source.actualBitrate = getCachedAudioQuality(
+      record,
+      track.dt
+    ).actualBitrate;
+    return source;
   }
   async _getAudioSourceFromNetease(track: Track): Promise<AudioSource | null> {
     if (isAccountLoggedIn()) {
@@ -802,6 +819,7 @@ export default class Player {
       return createRemoteAudioSource(source, {
         origin: 'netease',
         format: audio.codec,
+        actualBitrate: audio.actualBitrate,
         cacheAfterLoad: settings.automaticallyCacheSongs
           ? () => cacheTrackSource(track, source, audio.actualBitrate)
           : null,
@@ -823,12 +841,14 @@ export default class Player {
       return createRemoteAudioSource(source, {
         origin: 'netease',
         format: 'mp3',
+        actualBitrate: 128000,
       });
     }
   }
   async _getAudioSourceFromUnblockMusic(
     track: Track,
-    excludedProviders: string[] = []
+    excludedProviders: string[] = [],
+    sources = getAppStore().settings.unmSource
   ): Promise<AudioSource | null> {
     console.debug(`[debug][Player.ts] _getAudioSourceFromUnblockMusic`);
 
@@ -859,21 +879,17 @@ export default class Player {
       }
     };
 
-    const retrieveSongInfo = await requestUnblockedSong(
-      getAppStore().settings.unmSource,
-      track,
-      {
-        enableFlac: getAppStore().settings.unmEnableFlac || null,
-        proxyUri: getAppStore().settings.unmProxyUri || null,
-        searchMode: determineSearchMode(getAppStore().settings.unmSearchMode),
-        excludedSources: excludedProviders,
-        config: {
-          'joox:cookie': getAppStore().settings.unmJooxCookie || null,
-          'qq:cookie': getAppStore().settings.unmQQCookie || null,
-          'ytdl:exe': getAppStore().settings.unmYtDlExe || null,
-        },
-      }
-    );
+    const retrieveSongInfo = await requestUnblockedSong(sources, track, {
+      enableFlac: getAppStore().settings.unmEnableFlac || null,
+      proxyUri: getAppStore().settings.unmProxyUri || null,
+      searchMode: determineSearchMode(getAppStore().settings.unmSearchMode),
+      excludedSources: excludedProviders,
+      config: {
+        'joox:cookie': getAppStore().settings.unmJooxCookie || null,
+        'qq:cookie': getAppStore().settings.unmQQCookie || null,
+        'ytdl:exe': getAppStore().settings.unmYtDlExe || null,
+      },
+    });
 
     if (!retrieveSongInfo) {
       return null;
@@ -881,13 +897,17 @@ export default class Player {
 
     if (retrieveSongInfo.source !== 'bilibili') {
       const settings = getAppStore().settings;
+      const { format, actualBitrate = 0 } = unblockedQuality(
+        retrieveSongInfo.source,
+        retrieveSongInfo.url
+      );
       if (await shouldUseSharedAudioProxy(settings.shareCacheWithYpm)) {
         return createSharedAudioProxy({
           track,
           quality: settings.musicQuality,
           source: retrieveSongInfo.url,
-          format: 'mp3',
-          actualBitrate: 128000,
+          format,
+          actualBitrate,
           cache: settings.automaticallyCacheSongs,
           origin: 'unm',
           provider: retrieveSongInfo.source,
@@ -896,6 +916,7 @@ export default class Player {
       }
       return createRemoteAudioSource(retrieveSongInfo.url, {
         origin: 'unm',
+        actualBitrate,
         provider: retrieveSongInfo.source,
         excludedProviders,
         // A format hint lets Howler accept signed URLs without extensions.
@@ -905,7 +926,7 @@ export default class Player {
               cacheTrackSource(
                 track,
                 retrieveSongInfo.url,
-                128000,
+                actualBitrate,
                 `unm:${retrieveSongInfo.source}`
               )
           : null,
@@ -914,6 +935,8 @@ export default class Player {
 
     const buffer = base642Buffer(retrieveSongInfo.url);
     const source = this._getAudioSourceBlobURL(buffer, 'unm');
+    const bitrate = averageBitrate(buffer.byteLength, track.dt);
+    source.actualBitrate = bitrate;
     source.provider = retrieveSongInfo.source;
     source.excludedProviders = excludedProviders;
     const settings = getAppStore().settings;
@@ -926,7 +949,7 @@ export default class Player {
             importTrackIntoSharedCache(
               track,
               buffer,
-              128000,
+              bitrate,
               settings.musicQuality,
               source.format
             )
@@ -934,7 +957,7 @@ export default class Player {
             cacheTrackSource(
               track,
               `data:${source.mimeType};base64,${retrieveSongInfo.url}`,
-              128000,
+              bitrate,
               'unm:bilibili'
             );
     }
@@ -944,14 +967,68 @@ export default class Player {
     track: Track,
     { afterOrigin = null }: { afterOrigin?: AudioSourceOrigin | null } = {}
   ): Promise<AudioSource | null> {
-    const resolvers = {
-      cache: () => this._getAudioSourceFromCache(String(track.id)),
-      netease: () => this._getAudioSourceFromNetease(track),
-      unm: () => this._getAudioSourceFromUnblockMusic(track),
-    };
-    return resolveAudioSource(resolvers, afterOrigin, (origin, error) => {
+    const onError = (origin: AudioSourceOrigin, error: unknown) => {
       console.warn(`[Player] ${origin} 音源请求失败，继续尝试下一层`, error);
-    });
+    };
+    const netease = () => this._getAudioSourceFromNetease(track);
+    const unm = () => this._getAudioSourceFromUnblockMusic(track);
+    if (afterOrigin === 'netease' || afterOrigin === 'unm') {
+      return resolveAudioSource({ unm }, afterOrigin, onError);
+    }
+    const settings = getAppStore().settings;
+    const providers =
+      isDesktopRuntime &&
+      settings.enableUnblockNeteaseMusic &&
+      settings.unmSearchMode === 'quality-first'
+        ? (settings.unmSource?.trim() || 'qq')
+            .split(',')
+            .map(id => id.trim().toLowerCase())
+        : [];
+    const compareQQ = providers.includes('qq');
+    const cached =
+      afterOrigin === 'cache'
+        ? null
+        : await resolveAudioSource(
+            { cache: () => this._getAudioSourceFromCache(track) },
+            null,
+            onError
+          );
+    const target =
+      compareQQ && settings.unmEnableFlac ? 'flac' : settings.musicQuality;
+    if (cached && meetsQuality(cached, target)) return cached;
+    if (!compareQQ && !cached)
+      return resolveAudioSource({ netease, unm }, null, onError);
+    const primary = resolveAudioSource(
+      compareQQ ? { netease } : { netease, unm },
+      null,
+      onError
+    );
+    const resolveUnm = (excluded: string[], sources?: string) =>
+      resolveAudioSource(
+        {
+          unm: () =>
+            this._getAudioSourceFromUnblockMusic(track, excluded, sources),
+        },
+        null,
+        onError
+      );
+    return choosePlaybackSource(
+      primary,
+      compareQQ ? resolveUnm([], 'qq') : Promise.resolve(null),
+      cached,
+      async () => {
+        if (compareQQ) {
+          return providers.some(id => id && id !== 'qq')
+            ? resolveUnm(['qq'])
+            : null;
+        }
+        // Sequential search may already have tried UNM after a NetEase miss.
+        const tried = await primary;
+        return tried
+          ? resolveUnm(tried.provider ? [tried.provider] : [])
+          : null;
+      }
+    );
   }
   _replaceCurrentTrack(
     id: number,
@@ -971,6 +1048,10 @@ export default class Player {
         this._howler = null;
         previousHowler?.stop();
         Howler.unload();
+        revokeBlobURLs(this.createdBlobRecords, url =>
+          URL.revokeObjectURL(url)
+        );
+        this.createdBlobRecords = [];
         this._progress = 0;
         this._audioDuration = 0;
         this._playerSync.persist(0);
@@ -1016,7 +1097,16 @@ export default class Player {
     track: Track,
     isCurrent: () => boolean
   ): Promise<void> {
-    if (!isCurrent() || (await hasTrackSource(track.id))) return;
+    if (!isCurrent()) return;
+    const cached = await getTrackSource(track.id);
+    if (
+      cached &&
+      meetsQuality(
+        getCachedAudioQuality(cached, track.dt),
+        getAppStore().settings.musicQuality
+      )
+    )
+      return;
     if (!isCurrent()) return;
 
     // Recheck before audio download so stale queues cannot consume bandwidth.

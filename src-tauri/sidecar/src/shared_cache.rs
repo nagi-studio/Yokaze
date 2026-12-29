@@ -23,11 +23,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
 use yesplaymusic_core::cache::{
-    AudioCodec, AudioQuality, CacheKey, CacheLease, CacheWriteRequest, TrackCache,
+    AudioCodec, AudioQuality, CacheError, CacheKey, CacheLease, CacheMetadata, CacheWriteRequest,
+    CacheWriter, TrackCache,
 };
 
 const MAX_IMPORT_BODY_BYTES: usize = 513 * 1024 * 1024;
 const AUDIO_CODEC_HEADER: &str = "x-ypm-audio-codec";
+const AUDIO_BITRATE_HEADER: &str = "x-ypm-audio-bitrate";
 // Absorb short scheduling delays without tying playback to disk throughput.
 const CACHE_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -95,6 +97,7 @@ struct AudioQuery {
     source: Option<String>,
     codec: Option<String>,
     actual_bitrate: Option<u32>,
+    duration_ms: Option<u64>,
     cache: Option<bool>,
 }
 
@@ -250,11 +253,12 @@ async fn import_handler(
         let cache = TrackCache::open(root)?;
         let mut writer = cache.begin_write(request)?;
         writer.write_all(&audio)?;
-        writer.finish()
+        publish_upgrade(&cache, request, writer)
     })
     .await;
     match result {
-        Ok(Ok(saved)) => (
+        Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(Some(saved))) => (
             StatusCode::CREATED,
             Json(json!({ "imported": true, "bytes": saved.bytes })),
         )
@@ -290,9 +294,14 @@ async fn audio_handler(
         return json_error(StatusCode::BAD_REQUEST, "unsupported audio quality");
     };
     let key = CacheKey::new(track_id, quality);
+    let codec = query.codec.as_deref().and_then(|codec| codec.parse().ok());
     match lookup_cache(state.cache_root.as_ref().clone(), key).await {
         Ok(Some(lease)) => {
-            return cached_audio_response(lease, method, headers.get(header::RANGE)).await;
+            if query.source.is_none()
+                || !is_audio_upgrade(lease.metadata(), codec, query.actual_bitrate)
+            {
+                return cached_audio_response(lease, method, headers.get(header::RANGE)).await;
+            }
         }
         Ok(None) => {}
         Err(error) => {
@@ -300,10 +309,41 @@ async fn audio_handler(
         }
     }
 
-    let Some(source) = query.source.clone() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    proxy_upstream(state, track_id, quality, query, &source, headers).await
+    proxy_upstream(state, key, query, codec, headers).await
+}
+
+fn is_audio_upgrade(
+    cached: &CacheMetadata,
+    codec: Option<AudioCodec>,
+    actual_bitrate: Option<u32>,
+) -> bool {
+    let kbps = |bitrate: u32| (u64::from(bitrate) + 500) / 1000;
+    match codec {
+        Some(AudioCodec::Flac) => cached.codec != AudioCodec::Flac,
+        Some(codec) => {
+            codec == cached.codec
+                && actual_bitrate.is_some_and(|bitrate| kbps(bitrate) > kbps(cached.actual_bitrate))
+        }
+        None => false,
+    }
+}
+
+// A prefetch or IndexedDB import can finish after playback has cached a better file.
+fn publish_upgrade(
+    cache: &TrackCache,
+    request: CacheWriteRequest,
+    writer: CacheWriter<'_>,
+) -> Result<Option<CacheMetadata>, CacheError> {
+    if let Some(lease) = cache.lookup(request.key)? {
+        if !is_audio_upgrade(
+            lease.metadata(),
+            Some(request.codec),
+            Some(request.actual_bitrate),
+        ) {
+            return Ok(None);
+        }
+    }
+    writer.finish().map(Some)
 }
 
 async fn delete_audio_handler(
@@ -391,7 +431,7 @@ async fn cached_audio_response(
     } else {
         StatusCode::OK
     };
-    insert_audio_headers(&mut response, metadata.codec, length);
+    insert_audio_headers(&mut response, &metadata, length);
     if partial {
         response.headers_mut().insert(
             header::CONTENT_RANGE,
@@ -432,12 +472,14 @@ fn lease_body(lease: CacheLease, remaining: u64) -> Body {
 
 async fn proxy_upstream(
     state: SharedCacheState,
-    track_id: i64,
-    quality: AudioQuality,
+    key: CacheKey,
     query: AudioQuery,
-    source: &str,
+    codec: Option<AudioCodec>,
     headers: HeaderMap,
 ) -> Response<Body> {
+    let Some(source) = query.source.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let source = match Url::parse(source) {
         Ok(source) if matches!(source.scheme(), "http" | "https") => source,
         _ => return json_error(StatusCode::BAD_REQUEST, "invalid upstream audio URL"),
@@ -451,44 +493,48 @@ async fn proxy_upstream(
         Err(_) => return json_error(StatusCode::BAD_GATEWAY, "upstream audio is unavailable"),
     };
     let status = upstream.status();
-    let upstream_headers = upstream.headers().clone();
-    let full_range_bytes = full_content_range_bytes(&upstream_headers);
-    let complete_response = status == StatusCode::OK
-        || (status == StatusCode::PARTIAL_CONTENT && full_range_bytes.is_some());
-    let expected_bytes = if status == StatusCode::OK {
-        upstream.content_length()
-    } else {
-        full_range_bytes
+    let (total_bytes, complete_response) = match status {
+        StatusCode::OK => (upstream.content_length(), true),
+        StatusCode::PARTIAL_CONTENT => content_range_total(upstream.headers())
+            .map_or((None, false), |(total, complete)| (Some(total), complete)),
+        _ => (None, false),
     };
-    let cache_sender = if query.cache.unwrap_or(false) && complete_response {
-        let Some(codec) = query.codec.as_deref() else {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "audio codec is required for caching",
-            );
-        };
-        let request = match cache_write_request(
-            track_id,
-            quality.bitrate(),
-            codec,
-            query.actual_bitrate.unwrap_or_else(|| quality.bitrate()),
-            expected_bytes,
-        ) {
-            Ok(request) => request,
-            Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
-        };
-        Some(spawn_cache_writer(
-            state.cache_root.as_ref().clone(),
-            request,
-        ))
-    } else {
-        None
+    let actual_bitrate = query
+        .actual_bitrate
+        .filter(|&bitrate| bitrate > 0)
+        .or_else(|| {
+            // Convert bytes per millisecond to bits per second.
+            let estimated =
+                (u128::from(total_bytes?) * 8_000).checked_div(u128::from(query.duration_ms?))?;
+            u32::try_from(estimated).ok().filter(|&bitrate| bitrate > 0)
+        });
+    let cache_sender = match (codec, actual_bitrate) {
+        (Some(codec), Some(actual_bitrate)) if query.cache == Some(true) && complete_response => {
+            if key.track_id <= 0 {
+                return json_error(StatusCode::BAD_REQUEST, "invalid track ID");
+            }
+            let request = CacheWriteRequest {
+                expected_bytes: total_bytes,
+                ..CacheWriteRequest::new(key, codec, actual_bitrate)
+            };
+            Some(spawn_cache_writer(
+                state.cache_root.as_ref().clone(),
+                request,
+            ))
+        }
+        _ => None,
     };
 
-    let stream: UpstreamStream = Box::pin(upstream.bytes_stream());
-    let mut response = Response::new(proxy_body(stream, cache_sender));
+    let mut response = Response::new(Body::empty());
     *response.status_mut() = status;
-    copy_upstream_audio_headers(&upstream_headers, response.headers_mut());
+    copy_upstream_audio_headers(upstream.headers(), response.headers_mut());
+    if let Some(actual_bitrate) = actual_bitrate.filter(|_| status.is_success()) {
+        response
+            .headers_mut()
+            .insert(AUDIO_BITRATE_HEADER, HeaderValue::from(actual_bitrate));
+    }
+    let stream: UpstreamStream = Box::pin(upstream.bytes_stream());
+    *response.body_mut() = proxy_body(stream, cache_sender);
     response
 }
 
@@ -546,8 +592,8 @@ fn spawn_cache_writer(
                 match message {
                     CacheWriteMessage::Chunk(bytes) => writer.write_all(&bytes)?,
                     CacheWriteMessage::Complete => {
-                        writer.finish()?;
-                        return Ok::<(), yesplaymusic_core::cache::CacheError>(());
+                        publish_upgrade(&cache, request, writer)?;
+                        return Ok::<(), CacheError>(());
                     }
                 }
             }
@@ -617,7 +663,7 @@ fn parse_range(range: Option<&HeaderValue>, total: u64) -> Result<Option<(u64, u
     Ok(Some((start, end)))
 }
 
-fn full_content_range_bytes(headers: &HeaderMap) -> Option<u64> {
+fn content_range_total(headers: &HeaderMap) -> Option<(u64, bool)> {
     let value = headers.get(header::CONTENT_RANGE)?.to_str().ok()?;
     let value = value.strip_prefix("bytes ")?;
     let (range, total) = value.split_once('/')?;
@@ -625,7 +671,10 @@ fn full_content_range_bytes(headers: &HeaderMap) -> Option<u64> {
     let start = start.parse::<u64>().ok()?;
     let end = end.parse::<u64>().ok()?;
     let total = total.parse::<u64>().ok()?;
-    (start == 0 && end.checked_add(1) == Some(total)).then_some(total)
+    if start > end || end >= total {
+        return None;
+    }
+    Some((total, start == 0 && end + 1 == total))
 }
 
 fn range_not_satisfiable(total: u64) -> Response<Body> {
@@ -637,8 +686,8 @@ fn range_not_satisfiable(total: u64) -> Response<Body> {
     response
 }
 
-fn insert_audio_headers(response: &mut Response<Body>, codec: AudioCodec, length: u64) {
-    let content_type = match codec {
+fn insert_audio_headers(response: &mut Response<Body>, metadata: &CacheMetadata, length: u64) {
+    let content_type = match metadata.codec {
         AudioCodec::Mp3 => "audio/mpeg",
         AudioCodec::Flac => "audio/flac",
         AudioCodec::Aac => "audio/aac",
@@ -656,7 +705,11 @@ fn insert_audio_headers(response: &mut Response<Body>, codec: AudioCodec, length
         .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     response.headers_mut().insert(
         AUDIO_CODEC_HEADER,
-        HeaderValue::from_static(codec.extension()),
+        HeaderValue::from_static(metadata.codec.extension()),
+    );
+    response.headers_mut().insert(
+        AUDIO_BITRATE_HEADER,
+        HeaderValue::from(metadata.actual_bitrate),
     );
     response
         .headers_mut()
@@ -761,14 +814,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audio_proxy_prefers_shared_cache_over_upstream() {
+    async fn audio_proxy_only_bypasses_cached_mp3_for_higher_bitrate() {
         let directory = tempdir().unwrap();
         let base_root = directory.path().join("ypm");
         let cache = TrackCache::open(base_root.join("audio")).unwrap();
         let request = CacheWriteRequest::new(
             CacheKey::new(42, AudioQuality::High320),
             AudioCodec::Mp3,
-            320_000,
+            256_000,
         );
         let mut writer = cache.begin_write(request).unwrap();
         writer.write_all(b"cached audio").unwrap();
@@ -790,28 +843,51 @@ mod tests {
         let app = router(SharedCacheState::testing(base_root));
         enable(&app).await;
         let source = format!("http://{address}/audio");
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("quality", "320000")
-            .append_pair("source", &source)
-            .append_pair("codec", "mp3")
-            .append_pair("actualBitrate", "320000")
-            .append_pair("cache", "true")
-            .finish();
+        for (incoming_bitrate, expected_audio, expected_bitrate) in [
+            ("256000", "cached audio", "256000"),
+            ("256001", "cached audio", "256000"),
+            ("192000", "cached audio", "256000"),
+            ("320000", "network audio", "320000"),
+        ] {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("quality", "320000")
+                .append_pair("source", &source)
+                .append_pair("codec", "mp3")
+                .append_pair("actualBitrate", incoming_bitrate)
+                .append_pair("cache", "false")
+                .finish();
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/native/shared-cache/audio/42?{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[AUDIO_BITRATE_HEADER], expected_bitrate);
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                expected_audio
+            );
+        }
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+
         let response = app
             .oneshot(
                 axum::http::Request::builder()
-                    .uri(format!("/native/shared-cache/audio/42?{query}"))
+                    .method(Method::HEAD)
+                    .uri("/native/shared-cache/audio/42?quality=320000")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.into_body().collect().await.unwrap().to_bytes(),
-            "cached audio"
-        );
-        assert_eq!(upstream_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(response.headers()[AUDIO_CODEC_HEADER], "mp3");
+        assert_eq!(response.headers()[AUDIO_BITRATE_HEADER], "256000");
         task.abort();
     }
 
@@ -852,59 +928,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completed_proxy_download_is_published_to_shared_cache() {
+    async fn complete_range_caches_m4a_and_upgrades_mp3_to_flac_without_bitrate_hints() {
         let directory = tempdir().unwrap();
         let base_root = directory.path().join("ypm");
+        let key = CacheKey::new(43, AudioQuality::Lossless);
+        let cache = TrackCache::open(base_root.join("audio")).unwrap();
+        let mut writer = cache
+            .begin_write(CacheWriteRequest::new(key, AudioCodec::Mp3, 320_000))
+            .unwrap();
+        writer.write_all(b"cached mp3").unwrap();
+        writer.finish().unwrap();
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let upstream = Router::new().route("/audio", get(|| async { "downloaded audio" }));
+        let upstream = Router::new().route(
+            "/audio",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers[header::RANGE], "bytes=0-");
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [(header::CONTENT_RANGE, "bytes 0-15/16")],
+                    "downloaded audio",
+                )
+            }),
+        );
         let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
 
-        let app = router(SharedCacheState::testing(base_root.clone()));
+        let app = router(SharedCacheState::testing(base_root));
         enable(&app).await;
         let source = format!("http://{address}/audio");
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("quality", "128000")
-            .append_pair("source", &source)
-            .append_pair("codec", "mp3")
-            .append_pair("actualBitrate", "128000")
-            .append_pair("cache", "true")
-            .finish();
-        let response = app
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri(format!("/native/shared-cache/audio/43?{query}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.into_body().collect().await.unwrap().to_bytes(),
-            "downloaded audio"
-        );
+        for (track_id, codec, expected_total) in
+            [(43, AudioCodec::Flac, 16), (44, AudioCodec::M4a, 32)]
+        {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("quality", "350000")
+                .append_pair("source", &source)
+                .append_pair("codec", codec.extension())
+                .append_pair("durationMs", "1")
+                .append_pair("cache", "true")
+                .finish();
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/native/shared-cache/audio/{track_id}?{query}"))
+                        .header(header::RANGE, "bytes=0-")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 0-15/16");
+            assert_eq!(response.headers()[AUDIO_BITRATE_HEADER], "128000");
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                "downloaded audio"
+            );
 
-        let key = CacheKey::new(43, AudioQuality::Low128);
-        // Ten seconds, not two: a loaded Windows CI runner has blown the
-        // shorter window while the writer task was starved.
-        let mut lease = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if let Some(lease) = TrackCache::open(base_root.join("audio"))
-                    .unwrap()
-                    .lookup(key)
-                    .unwrap()
-                {
-                    break lease;
+            // Ten seconds, not two: a loaded Windows CI runner has blown the
+            // shorter window while the writer task was starved.
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while cache.total_bytes().unwrap() != expected_total {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("completed proxy response should publish the cache");
-        let mut audio = Vec::new();
-        lease.read_to_end(&mut audio).unwrap();
-        assert_eq!(audio, b"downloaded audio");
+            })
+            .await
+            .expect("completed proxy response should publish the cache");
+            let key = CacheKey::new(track_id, AudioQuality::Lossless);
+            let mut lease = cache.lookup(key).unwrap().unwrap();
+            assert_eq!(lease.metadata().codec, codec);
+            assert_eq!(lease.metadata().actual_bitrate, 128_000);
+            let mut audio = Vec::new();
+            lease.read_to_end(&mut audio).unwrap();
+            assert_eq!(audio, b"downloaded audio");
+        }
         task.abort();
     }
 
@@ -938,8 +1036,8 @@ mod tests {
         body.extend_from_slice(b"imported audio");
         write!(body, "\r\n--{boundary}--\r\n").unwrap();
 
-        let response = app
-            .oneshot(
+        let import = |body| {
+            app.clone().oneshot(
                 axum::http::Request::builder()
                     .method(Method::POST)
                     .uri("/native/shared-cache/import")
@@ -950,13 +1048,15 @@ mod tests {
                     .body(Body::from(body))
                     .unwrap(),
             )
-            .await
-            .unwrap();
+        };
+        let body = String::from_utf8(body).unwrap();
+        let lower = body
+            .replace("191000", "128000")
+            .replace("imported audio", "lower");
+        assert_eq!(import(body).await.unwrap().status(), StatusCode::CREATED);
         assert_eq!(
-            response.status(),
-            StatusCode::CREATED,
-            "{}",
-            String::from_utf8_lossy(&to_bytes(response.into_body(), 4096).await.unwrap())
+            import(lower).await.unwrap().status(),
+            StatusCode::NO_CONTENT
         );
 
         let cache = TrackCache::open(base_root.join("audio")).unwrap();
@@ -993,12 +1093,12 @@ mod tests {
             header::CONTENT_RANGE,
             HeaderValue::from_static("bytes 0-9/10"),
         );
-        assert_eq!(full_content_range_bytes(&headers), Some(10));
+        assert_eq!(content_range_total(&headers), Some((10, true)));
 
         headers.insert(
             header::CONTENT_RANGE,
             HeaderValue::from_static("bytes 5-9/10"),
         );
-        assert_eq!(full_content_range_bytes(&headers), None);
+        assert_eq!(content_range_total(&headers), Some((10, false)));
     }
 }

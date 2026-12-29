@@ -1,3 +1,4 @@
+import { getCachedAudioQuality } from '../src/utils/audioSource';
 import { describe, expect, test } from 'bun:test';
 import {
   configureSafeNeteaseApiCache,
@@ -15,7 +16,6 @@ describe('网易云 API 响应缓存安全', () => {
 
     expect(configured).toEqual({ enabled: false });
   });
-
 });
 
 describe('历史音频缓存可信标记', () => {
@@ -33,5 +33,33 @@ describe('历史音频缓存可信标记', () => {
         1868238759
       )
     ).toBe(false);
+  });
+});
+
+describe('历史音频缓存的实际音质', () => {
+  test('QQ FLAC 根据音频字节和时长修正历史 128k 标记', () => {
+    const source = new ArrayBuffer(625_000);
+    new Uint8Array(source).set([0x66, 0x4c, 0x61, 0x43]);
+    const record = { source, from: 'unm:qq', bitRate: 128_000 };
+
+    expect(getCachedAudioQuality(record, 10_000)).toEqual({
+      format: 'flac',
+      actualBitrate: 500_000,
+    });
+    expect(getCachedAudioQuality(record)).toEqual({
+      format: 'flac',
+      actualBitrate: 0,
+    });
+  });
+
+  test('QQ MP3 的 128k 标记保留来源码率', () => {
+    const source = new ArrayBuffer(200_000);
+    new Uint8Array(source).set([0x49, 0x44, 0x33]);
+    expect(
+      getCachedAudioQuality(
+        { source, from: 'unm:qq', bitRate: 128_000 },
+        10_000
+      )
+    ).toEqual({ format: 'mp3', actualBitrate: 128_000 });
   });
 });

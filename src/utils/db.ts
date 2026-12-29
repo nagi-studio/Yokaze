@@ -3,6 +3,13 @@ import Dexie from 'dexie';
 import type { Table } from 'dexie';
 import { getAppStore, getAppStoreIfReady } from '@/stores/accessor';
 import { isTrustedTrackSource } from '@/utils/audioCacheIntegrity';
+import {
+  averageBitrate,
+  getCachedAudioQuality,
+  inferAudioFormatFromUrl,
+  isBetterAudio,
+  sniffAudioFormat,
+} from '@/utils/audioSource';
 import { createKeyedTaskPool, sumTrackSourceStats } from '@/utils/cacheStats';
 import { readTrackDetails, type TrackDetailRecord } from '@/utils/cacheRefresh';
 import { isCacheLimitExceeded } from '@/utils/cachePolicy';
@@ -148,9 +155,22 @@ export function cacheTrackSource(
   from = 'netease'
 ) {
   if (!isDesktopRuntime) return;
-  return runTrackSourceCacheOnce(trackInfo.id, async () => {
-    // Cache hits return through the read path and must not be counted twice.
-    if (await hasTrackSource(trackInfo.id)) return null;
+  const id = trackInfo.id;
+  return runTrackSourceCacheOnce(`${id}:${url}`, async () => {
+    const existing = await db.trackSources.get(id);
+    if (existing && isTrustedTrackSource(existing, id)) {
+      const cached = getCachedAudioQuality(existing, trackInfo.dt);
+      const hint = inferAudioFormatFromUrl(url);
+      if (
+        cached.format === 'flac' ||
+        (hint &&
+          hint === cached.format &&
+          bitRate > 0 &&
+          !isBetterAudio({ format: hint, actualBitrate: bitRate }, cached))
+      ) {
+        return null;
+      }
+    }
 
     const name = trackInfo.name ?? 'Unknown';
     const artist =
@@ -167,23 +187,43 @@ export function cacheTrackSource(
       void axios.get(`${cover}?param=1024y1024`);
     }
 
-    const response = await axios.get<ArrayBuffer>(url, {
+    const { data: source } = await axios.get<ArrayBuffer>(url, {
       responseType: 'arraybuffer',
     });
-    await db.trackSources.put({
-      id: trackInfo.id,
-      validatedTrackID: Number(trackInfo.id),
-      source: response.data,
-      bitRate,
-      from,
-      name,
-      artist,
-      createTime: new Date().getTime(),
+    const format = sniffAudioFormat(source);
+    if (format === null) {
+      throw new Error('Downloaded track has no recognized audio format');
+    }
+    const actualBitrate =
+      bitRate === 0 ? averageBitrate(source.byteLength, trackInfo.dt) : bitRate;
+    const addedBytes = await db.transaction('rw', db.trackSources, async () => {
+      const current = await db.trackSources.get(id);
+      if (current && isTrustedTrackSource(current, id)) {
+        const cached = getCachedAudioQuality(current, trackInfo.dt);
+        if (
+          cached.format &&
+          !isBetterAudio({ format, actualBitrate }, cached)
+        ) {
+          return null;
+        }
+      }
+      await db.trackSources.put({
+        id,
+        validatedTrackID: id,
+        source,
+        bitRate: actualBitrate,
+        from,
+        name,
+        artist,
+        createTime: Date.now(),
+      });
+      return source.byteLength - (current?.source?.byteLength ?? 0);
     });
+    if (addedBytes === null) return null;
     console.debug(`[debug][db.js] cached track 👉 ${name} by ${artist}`);
-    tracksCacheBytes += response.data.byteLength;
+    tracksCacheBytes = Math.max(0, tracksCacheBytes + addedBytes);
     await trimTrackSourceCache();
-    return { trackID: trackInfo.id, source: response.data, bitRate };
+    return { trackID: id, source, bitRate: actualBitrate };
   });
 }
 

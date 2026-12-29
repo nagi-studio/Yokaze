@@ -276,6 +276,7 @@ export default {
         title: '音源の検索モード',
         fast: '速度優先',
         order: '順序優先',
+        quality: '音質優先（NetEase + QQ）',
       },
       cookie: {
         joox: 'Joox 用の Cookie',
